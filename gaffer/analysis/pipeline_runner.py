@@ -1,0 +1,329 @@
+"""
+gaffer/analysis/pipeline_runner.py
+───────────────────────────────────
+Shared instrumented pipeline runner. Originally built for the evaluation
+suite (evaluation/clip_runner.py) and relocated here in v2.0 so the new
+gaffer/analyst/ query engine can reuse the exact same headless run instead
+of duplicating ~150 lines of already-validated orchestration. evaluation/
+imports from here now; this module has no dependency on evaluation/.
+
+Re-runs the exact perception loop scripts/render_analytics_demo.py uses
+(detect -> team-assign -> track -> ball-filter -> ball-track -> ball-state
+-> engine.update() -> world_model.update()), headless -- no overlay, no
+video output. Parametrized by which world-model class drives the ball
+filter, so the same function produces both the v1.0 and v2.0 runs
+evaluate_ball_tracking.py compares, as well as the single v2.0 run
+gaffer/analyst/match_bundle.py needs.
+
+Every metric here is either pulled straight from an existing public method
+(engine.episodes_so_far(), engine.pass_network(), engine.match_report(),
+engine.pass_network_report(), engine.possession_summary(),
+world_model.score_candidate_px(), ball_filter.rejection_summary()) or, where
+nothing upstream tracks it yet, accumulated inline:
+  - ball live/extrapolated/lost classification (from ball_tracker's own
+    confidence convention -- not new, just counted)
+  - attacking-third entries per team (snap.ball_region + attack_dir, the
+    same mapping analytics_overlay.py's _attacking_third_pct() uses)
+  - the full per-frame event log (AnalyticsSnapshot.events only ever holds
+    the current frame's events -- nothing upstream keeps the whole match)
+"""
+
+from __future__ import annotations
+
+import statistics
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from gaffer.analytics.engine import PitchAnalyticsEngine
+from gaffer.analytics.episodes import Episode
+from gaffer.analytics.match_report import MatchReport
+from gaffer.analytics.pass_network_analytics import PassNetworkReport
+from gaffer.calibration.homography_manager import HomographyManager
+from gaffer.calibration.homography_propagator import HomographyPropagator
+from gaffer.detection.detector import FootballDetector
+from gaffer.detection.team_assigner import TeamAssigner
+from gaffer.events.base import FootballEvent
+from gaffer.tracking.ball_candidate_filter import BallCandidateFilter
+from gaffer.tracking.ball_state_estimator import BallStateEstimator
+from gaffer.tracking.ball_tracker import BallTracker
+from gaffer.tracking.tracker import PlayerTracker
+from gaffer.tracking.world_model import BallWorldModel
+from gaffer.tracking.world_model_v2 import WorldModelV2
+from gaffer.video.loader import VideoLoader
+
+_ATK_THIRD_FOR_DIR = {+1: "right_third", -1: "left_third"}
+
+
+@dataclass
+class ClipRunResult:
+    clip_name:                str
+    world_model_name:         str                                   # "v1.0" | "v2.0"
+    n_frames:                 int                                    # detection frames processed
+    duration_s:               float                                  # wall-clock span of the run
+    fps:                      float
+    ball_metrics:             dict
+    events:                   list[FootballEvent] = field(default_factory=list)
+    episodes:                 list[Episode] = field(default_factory=list)
+    pass_net_checkpoints:     dict[float, dict[tuple[int, int], int]] = field(default_factory=dict)
+    attacking_third_entries:  dict[str, list[float]] = field(default_factory=dict)
+    roles:                    dict = field(default_factory=dict)      # track_id -> PlayerRole, best-known by run end
+    match_report:             MatchReport | None = None
+    pass_network_report:      PassNetworkReport | None = None
+    possession:                dict = field(default_factory=dict)
+    formation_a:              str | None = None                        # e.g. "4-3-3", most-recent-window estimate
+    formation_b:              str | None = None
+    # v4.0 visualization timelines -- the per-frame analytics the snapshot
+    # already computes but that used to be discarded when this loop ended.
+    position_timeline:        list = field(default_factory=list)   # [time_s, track_id, team, x_m, y_m]
+    ball_timeline:            list = field(default_factory=list)   # [time_s, x_m, y_m] (v4.3)
+    possession_timeline:      list = field(default_factory=list)   # [time_s, owner] recorded on change only
+    space_control_timeline:   list = field(default_factory=list)   # [time_s, a_pct, b_pct, [[a,b] per third]]
+    pressing_samples:         list = field(default_factory=list)   # [time_s, pressing_team, ball_x, ball_y, intensity]
+    passes:                   list = field(default_factory=list)   # full PassEvent list (has pitch coords)
+    role_positions:           dict = field(default_factory=dict)   # role label -> [mean_x_m, mean_y_m]
+
+
+def run_clip(
+    clip_path: Path,
+    calib_path: Path,
+    *,
+    world_model_cls: type = WorldModelV2,
+    start: float = 0.0,
+    duration: float | None = None,
+    checkpoint_fracs: tuple[float, ...] = (1.0,),
+) -> ClipRunResult:
+    """Run the full perception + analytics pipeline once over [start, start+duration)
+    of clip_path, with world_model_cls driving the ball candidate filter."""
+    clip_path = Path(clip_path)
+    calib_path = Path(calib_path)
+
+    mgr = HomographyManager.from_calibration(calib_path)
+    loader = VideoLoader(str(clip_path))
+    detector = FootballDetector(verbose=False)
+
+    start_frame = int(start * loader.fps)
+    if duration is None:
+        n_total = loader.total_frames - start_frame
+    else:
+        n_total = min(int(duration * loader.fps), loader.total_frames - start_frame)
+
+    assigner = TeamAssigner()
+    fit_frames = loader.sample_frames(12, start=start_frame, count=n_total)
+    fit_dets = [detector.detect_raw(f) for f in fit_frames]
+    assigner.fit(fit_frames, fit_dets)
+
+    player_tracker = PlayerTracker(fps=loader.fps)
+    ball_tracker = BallTracker()
+    ball_filter = BallCandidateFilter()
+    ball_state = BallStateEstimator()
+    world_model = world_model_cls(fps=loader.fps)
+    engine = PitchAnalyticsEngine(mgr, fps=loader.fps,
+                                   image_size=(loader.width, loader.height))
+    propagator = HomographyPropagator(mgr)
+
+    all_events: list[FootballEvent] = []
+    attacking_third_entries: dict[str, list[float]] = {"teamA": [], "teamB": []}
+    prev_in_atk_third = {"teamA": False, "teamB": False}
+
+    n_live = n_extrapolated = n_lost = 0
+    n_lost_streaks = 0
+    in_lost_streak = False
+    cur_run = 0
+    continuity_runs: list[int] = []
+    wm_scores: list[float] = []
+
+    checkpoints_sorted = sorted(checkpoint_fracs)
+    next_ckpt_i = 0
+    pass_net_checkpoints: dict[float, dict] = {}
+
+    # Last-known-good, not literally-last-frame: formation_a/b is a rolling-
+    # window estimate that can legitimately read None on any single frame
+    # (camera angle, occlusion, end-of-clip cut) even when it was confidently
+    # non-None moments earlier -- same "trust the best-known state, not just
+    # the final instant" rule roles.py's RoleTracker already follows.
+    last_formation_a: str | None = None
+    last_formation_b: str | None = None
+
+    # v4.0 visualization timelines (see ClipRunResult) -- all read straight
+    # off the snapshot the engine already builds every detection frame.
+    position_timeline: list = []
+    ball_timeline: list = []
+    possession_timeline: list = []
+    last_owner: object = "__unset__"      # sentinel != None (None = contested, a real value)
+    space_control_timeline: list = []
+    pressing_samples: list = []
+    role_pos_sums: dict[str, list] = {}   # label -> [sum_x, sum_y, n]
+
+    # Multi-anchor homography walk (v4.2): snap H to the nearest calibrated
+    # anchor and propagate FORWARD from it, instead of propagating a single
+    # anchor from frame 0 across the whole clip (which projected everything to
+    # the wrong place far from that anchor -- exactly the drift the side-by-side
+    # minimap exposed). Same proven logic gaffer/analyst/commentary_video.py
+    # uses. With one anchor this holds it static before the calibration frame
+    # and propagates after -- still more correct than the old frame-0 start.
+    anchors = mgr.anchors
+    anchor_idx = 0
+
+    for frame_idx, frame in loader.frames(start=start_frame, count=n_total):
+        dets = detector.detect(frame, frame_idx)
+        dets = assigner.assign(frame, dets)
+        ball_dets = [d for d in dets if d.class_name == "ball"]
+        field_dets = [d for d in dets if d.class_name != "ball"]
+
+        if not anchors:
+            propagator.update(frame, exclude_dets=dets)
+        elif frame_idx < anchors[0][0]:
+            mgr.H = anchors[0][1].copy()                      # hold first anchor before it
+        else:
+            while anchor_idx + 1 < len(anchors) and frame_idx >= anchors[anchor_idx + 1][0]:
+                anchor_idx += 1
+                mgr.H = anchors[anchor_idx][1].copy()
+                propagator.reset()
+            if frame_idx == anchors[anchor_idx][0]:
+                mgr.H = anchors[anchor_idx][1].copy()          # land exactly on the anchor
+                propagator.reset()
+            propagator.update(frame, exclude_dets=dets)        # propagate forward from it
+
+        if frame_idx != detector._last_detect_idx:
+            continue  # skip frame -- nothing new to instrument
+
+        field_dets = player_tracker.update(field_dets, frame)
+        ball_dets = ball_filter.filter(
+            ball_dets, field_dets, frame_idx,
+            homography_manager=mgr,
+            last_ball_pos=ball_tracker.last_position_px(),
+            last_ball_vel=ball_tracker.last_velocity_vector(),
+            last_detection_frame=ball_tracker.last_detection_frame(),
+            state_estimator=ball_state,
+            world_model=world_model,
+        )
+        ball_result = ball_tracker.update(ball_dets, frame_idx)
+        state_det = (ball_result if ball_result is not None
+                     and ball_result.confidence > 0 else None)
+        ball_state.update(state_det, ball_tracker.last_velocity_vector(),
+                           field_dets, frame_idx)
+
+        all_dets = field_dets + ([ball_result] if ball_result is not None else [])
+        snap = engine.update(frame_idx, all_dets)
+        if snap is not None:
+            world_model.update(snap, mgr)
+
+        # ── ball-state classification ────────────────────────────────────
+        if ball_result is None:
+            n_lost += 1
+            if cur_run > 0:
+                continuity_runs.append(cur_run)
+            cur_run = 0
+            in_lost_streak = True
+        else:
+            if ball_result.confidence > 0:
+                n_live += 1
+            else:
+                n_extrapolated += 1
+            cur_run += 1
+            if in_lost_streak:
+                n_lost_streaks += 1
+                in_lost_streak = False
+            if mgr.is_valid():
+                wm_scores.append(world_model.score_candidate_px(ball_result.center, mgr))
+
+        # ── events + attacking-third entries ─────────────────────────────
+        if snap is not None:
+            all_events.extend(snap.events)
+            if snap.formation_a is not None:
+                last_formation_a = snap.formation_a.formation_str
+            if snap.formation_b is not None:
+                last_formation_b = snap.formation_b.formation_str
+            time_s = frame_idx / loader.fps
+            for team, shape in (("teamA", snap.team_a), ("teamB", snap.team_b)):
+                target = _ATK_THIRD_FOR_DIR.get(shape.attack_dir)
+                in_atk = target is not None and snap.ball_region == target
+                if in_atk and not prev_in_atk_third[team]:
+                    attacking_third_entries[team].append(time_s)
+                prev_in_atk_third[team] = in_atk
+
+            # ── v4.0 visualization timelines ──────────────────────────────
+            ts = round(time_s, 2)
+            for tid, (px, py) in snap.player_positions_m.items():
+                position_timeline.append(
+                    [ts, tid, snap.player_teams.get(tid), round(px, 2), round(py, 2)])
+            if snap.ball_xy is not None:
+                ball_timeline.append([ts, round(snap.ball_xy[0], 2), round(snap.ball_xy[1], 2)])
+            if snap.possession.owner != last_owner:
+                possession_timeline.append([ts, snap.possession.owner])
+                last_owner = snap.possession.owner
+            if snap.space_control is not None:
+                sc = snap.space_control
+                by_third = [[round(sc.by_third[i][0], 1), round(sc.by_third[i][1], 1)]
+                            if i in sc.by_third else [0.0, 0.0] for i in range(3)]
+                space_control_timeline.append(
+                    [ts, round(sc.teamA_pct, 1), round(sc.teamB_pct, 1), by_third])
+            if (snap.pressing is not None and snap.pressing.get("intensity", 0) >= 1
+                    and snap.ball_xy is not None and snap.possession.owner is not None):
+                pressing_team = "teamB" if snap.possession.owner == "teamA" else "teamA"
+                pressing_samples.append(
+                    [ts, pressing_team, round(snap.ball_xy[0], 2), round(snap.ball_xy[1], 2),
+                     int(snap.pressing["intensity"])])
+            for tid, role in snap.roles.items():
+                pos = snap.player_positions_m.get(tid)
+                if pos is not None:
+                    sums = role_pos_sums.setdefault(role.role, [0.0, 0.0, 0])
+                    sums[0] += pos[0]
+                    sums[1] += pos[1]
+                    sums[2] += 1
+
+        # ── pass-network checkpoints ──────────────────────────────────────
+        frac_done = (frame_idx - start_frame + 1) / n_total
+        while next_ckpt_i < len(checkpoints_sorted) and frac_done >= checkpoints_sorted[next_ckpt_i]:
+            pass_net_checkpoints[checkpoints_sorted[next_ckpt_i]] = dict(engine.pass_network())
+            next_ckpt_i += 1
+
+    formation_a = last_formation_a
+    formation_b = last_formation_b
+
+    loader.close()
+    if cur_run > 0:
+        continuity_runs.append(cur_run)
+    for frac in checkpoints_sorted:
+        pass_net_checkpoints.setdefault(frac, dict(engine.pass_network()))
+
+    n_detection_frames = n_live + n_extrapolated + n_lost
+    ball_metrics = {
+        "n_detection_frames":       n_detection_frames,
+        "n_live":                   n_live,
+        "n_extrapolated":           n_extrapolated,
+        "n_lost":                   n_lost,
+        "lost_pct":                 round(100 * n_lost / n_detection_frames, 1) if n_detection_frames else 0.0,
+        "mean_continuity_frames":   round(statistics.mean(continuity_runs), 1) if continuity_runs else 0.0,
+        "median_continuity_frames": round(statistics.median(continuity_runs), 1) if continuity_runs else 0.0,
+        "n_lost_streaks":           n_lost_streaks,
+        "mean_wm_score":            round(statistics.mean(wm_scores), 3) if wm_scores else 0.0,
+        "rejection_summary":        ball_filter.rejection_summary(),
+    }
+
+    return ClipRunResult(
+        clip_name=clip_path.stem,
+        world_model_name="v1.0" if world_model_cls is BallWorldModel else "v2.0",
+        n_frames=n_detection_frames,
+        duration_s=round(n_total / loader.fps, 1),
+        fps=loader.fps,
+        ball_metrics=ball_metrics,
+        events=all_events,
+        episodes=engine.episodes_so_far(),
+        pass_net_checkpoints=pass_net_checkpoints,
+        attacking_third_entries=attacking_third_entries,
+        roles=engine.roles_known(),
+        match_report=engine.match_report(),
+        pass_network_report=engine.pass_network_report(),
+        possession=engine.possession_summary(),
+        formation_a=formation_a,
+        formation_b=formation_b,
+        position_timeline=position_timeline,
+        ball_timeline=ball_timeline,
+        possession_timeline=possession_timeline,
+        space_control_timeline=space_control_timeline,
+        pressing_samples=pressing_samples,
+        passes=engine.passes(),
+        role_positions={label: [round(s[0] / s[2], 2), round(s[1] / s[2], 2)]
+                        for label, s in role_pos_sums.items() if s[2] > 0},
+    )

@@ -1,0 +1,135 @@
+{
+  "clip": "tactical_playlist_1.mp4",
+  "fps": 25.0,
+  "primary_frame_idx": 988,
+  "anchors": [
+    {
+      "frame_idx": 638,
+      "image_points": {
+        "left_penalty_spot": [
+          304,
+          279
+        ],
+        "left_penalty_box_tr": [
+          531,
+          183
+        ],
+        "left_arc_apex": [
+          481,
+          296
+        ],
+        "left_penalty_box_tl": [
+          263,
+          161
+        ],
+        "left_six_yard_tl": [
+          175,
+          210
+        ],
+        "left_six_yard_bl": [
+          0,
+          320
+        ],
+        "left_corner_top": [
+          362,
+          103
+        ],
+        "left_goal_center": [
+          96,
+          258
+        ],
+        "center_spot": [
+          1164,
+          352
+        ],
+        "halfway_line_top": [
+          1179,
+          161
+        ]
+      },
+      "homography": [
+        [
+          0.07425913927732111,
+          0.1230208466817667,
+          -39.236800554470484
+        ],
+        [
+          -0.021180824284490148,
+          0.3043899447543857,
+          -24.287939723988224
+        ],
+        [
+          -4.066789219762468e-05,
+          0.0021771998302024067,
+          1.0
+        ]
+      ],
+      "reprojection_mean_px": 3.5684993485273893,
+      "reprojection_max_px": 6.927990153906797
+    },
+    {
+      "frame_idx": 988,
+      "image_points": {
+        "left_penalty_spot": [
+          336,
+          330
+        ],
+        "left_penalty_box_tr": [
+          616,
+          212
+        ],
+        "left_penalty_box_br": [
+          233,
+          535
+        ],
+        "left_six_yard_tr": [
+          304,
+          253
+        ],
+        "left_six_yard_br": [
+          90,
+          390
+        ],
+        "left_arc_apex": [
+          554,
+          351
+        ],
+        "left_penalty_box_tl": [
+          295,
+          184
+        ],
+        "left_six_yard_tl": [
+          192,
+          240
+        ],
+        "left_corner_top": [
+          411,
+          116
+        ],
+        "left_goal_center": [
+          85,
+          298
+        ]
+      },
+      "homography": [
+        [
+          0.05817986978371442,
+          0.1024242843669737,
+          -35.75471574335386
+        ],
+        [
+          -0.023045894540625812,
+          0.2460212941515064,
+          -19.398992816424997
+        ],
+        [
+          -9.284384799750402e-05,
+          0.0018603139787718441,
+          0.9999999999999999
+        ]
+      ],
+      "reprojection_mean_px": 2.830068312945882,
+      "reprojection_max_px": 4.256944497901719
+    }
+  ]
+}
